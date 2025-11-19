@@ -243,6 +243,12 @@ class Unpacker:
         max_array_len=-1,
         max_map_len=-1,
         max_ext_len=-1,
+        # Streaming extensions
+        enable_incremental=False,
+        enable_compression=False,
+        enable_encryption=False,
+        encryption_key=None,
+        sensitive_fields=None,
     ):
         if unicode_errors is None:
             unicode_errors = "strict"
@@ -314,6 +320,14 @@ class Unpacker:
             raise TypeError("object_pairs_hook and object_hook are mutually exclusive")
         if not callable(ext_hook):
             raise TypeError("`ext_hook` is not callable")
+        
+        # Streaming extensions
+        self.enable_incremental = enable_incremental
+        self.enable_compression = enable_compression
+        self.enable_encryption = enable_encryption
+        self.encryption_key = encryption_key
+        self.sensitive_fields = sensitive_fields
+        self._stream_ctx = None
 
     def feed(self, next_bytes):
         assert self._feeding
@@ -661,6 +675,13 @@ class Packer:
         datetime=False,
         unicode_errors=None,
         buf_size=None,
+        # Streaming extensions
+        enable_incremental=False,
+        enable_compression=False,
+        compression_level=6,
+        enable_encryption=False,
+        encryption_key=None,
+        sensitive_fields=None,
     ):
         self._strict_types = strict_types
         self._use_float = use_single_float
@@ -672,6 +693,15 @@ class Packer:
         if default is not None and not callable(default):
             raise TypeError("default must be callable")
         self._default = default
+        
+        # Streaming extensions
+        self.enable_incremental = enable_incremental
+        self.enable_compression = enable_compression
+        self.compression_level = compression_level
+        self.enable_encryption = enable_encryption
+        self.encryption_key = encryption_key
+        self.sensitive_fields = sensitive_fields
+        self._stream_ctx = None
 
     def _pack(
         self,
