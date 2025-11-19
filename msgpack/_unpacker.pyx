@@ -280,6 +280,21 @@ cdef class Unpacker:
         Deprecated, use *max_buffer_size* instead.
         Limits max size of ext type.  (default: max_buffer_size)
 
+    :param bool enable_incremental:
+        Enable incremental data processing (default: False)
+
+    :param bool enable_compression:
+        Enable data compression (default: False)
+
+    :param bool enable_encryption:
+        Enable data encryption (default: False)
+
+    :param object encryption_key:
+        Encryption key (required if enable_encryption is True)
+
+    :param object sensitive_fields:
+        List of sensitive field paths to selectively decrypt (default: None)
+
     Example of streaming deserialize from file-like object::
 
         unpacker = Unpacker(file_like)
@@ -314,13 +329,28 @@ cdef class Unpacker:
     cdef object unicode_errors
     cdef Py_ssize_t max_buffer_size
     cdef uint64_t stream_offset
+    
+    # Streaming extensions
+    cdef object _stream_ctx
+    cdef bint enable_incremental
+    cdef bint enable_compression
+    cdef bint enable_encryption
+    cdef object encryption_key
+    cdef object sensitive_fields
 
     def __cinit__(self):
         self.buf = NULL
+        self._stream_ctx = None
 
     def __dealloc__(self):
         PyMem_Free(self.buf)
         self.buf = NULL
+        
+        # Clean up streaming extensions context if needed
+        if self._stream_ctx is not None:
+            from ._stream_extensions import _destroy_stream_extensions_context
+            _destroy_stream_extensions_context(self._stream_ctx)
+            self._stream_ctx = None
 
     @cython.critical_section
     def __init__(self, file_like=None, *, Py_ssize_t read_size=0,
@@ -332,7 +362,9 @@ cdef class Unpacker:
                  Py_ssize_t max_bin_len=-1,
                  Py_ssize_t max_array_len=-1,
                  Py_ssize_t max_map_len=-1,
-                 Py_ssize_t max_ext_len=-1):
+                 Py_ssize_t max_ext_len=-1,
+                 bint enable_incremental=False, bint enable_compression=False,
+                 bint enable_encryption=False, encryption_key=None, sensitive_fields=None):
         cdef const char *cerr=NULL
 
         self.object_hook = object_hook
@@ -378,6 +410,25 @@ cdef class Unpacker:
             self.unicode_errors = unicode_errors
             cerr = unicode_errors
 
+        # Configure streaming extensions
+        self.enable_incremental = enable_incremental
+        self.enable_compression = enable_compression
+        self.enable_encryption = enable_encryption
+        self.encryption_key = encryption_key
+        self.sensitive_fields = sensitive_fields
+
+        # Initialize streaming extensions context if needed
+        if enable_incremental or enable_compression or enable_encryption:
+            from ._stream_extensions import _create_stream_extensions_context
+            self._stream_ctx = _create_stream_extensions_context(
+                enable_incremental,
+                enable_compression,
+                -1,  # compression_level - not used in Unpacker
+                enable_encryption,
+                encryption_key,
+                sensitive_fields
+            )
+
         init_ctx(&self.ctx, object_hook, object_pairs_hook, list_hook,
                  ext_hook, use_list, raw, timestamp, strict_map_key, cerr,
                  max_str_len, max_bin_len, max_array_len,
@@ -389,14 +440,25 @@ cdef class Unpacker:
         cdef Py_buffer pybuff
         cdef char* buf
         cdef Py_ssize_t buf_len
+        cdef object processed_data
 
         if self.file_like is not None:
             raise AssertionError(
-                    "unpacker.feed() is not be able to use with `file_like`.")
+                    "unpacker.feed() is not be able to use with `file_like`."
+                )
 
         get_data_from_buffer(next_bytes, &pybuff, &buf, &buf_len)
         try:
-            self.append_buffer(buf, buf_len)
+            # Convert buffer to bytes for processing
+            processed_data = PyBytes_FromStringAndSize(buf, buf_len)
+            
+            # Apply streaming extensions processing
+            if self._stream_ctx is not None:
+                from ._stream_extensions import _unpack_stream_extensions
+                processed_data = _unpack_stream_extensions(self._stream_ctx, processed_data)
+            
+            # Append processed data
+            self.append_buffer(PyBytes_AsString(processed_data), PyBytes_Size(processed_data))
         finally:
             PyBuffer_Release(&pybuff)
 

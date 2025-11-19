@@ -98,6 +98,24 @@ cdef class Packer:
     :param int buf_size:
         The size of the internal buffer. (default: 256*1024)
         Useful if serialisation size can be correctly estimated,
+
+    :param bool enable_incremental:
+        Enable incremental data processing (default: False)
+
+    :param bool enable_compression:
+        Enable data compression (default: False)
+
+    :param int compression_level:
+        Compression level (1-9, default: 5)
+
+    :param bool enable_encryption:
+        Enable data encryption (default: False)
+
+    :param object encryption_key:
+        Encryption key (required if enable_encryption is True)
+
+    :param object sensitive_fields:
+        List of sensitive field paths to selectively encrypt (default: None)
         avoid unnecessary reallocations.
     """
     cdef msgpack_packer pk
@@ -109,6 +127,15 @@ cdef class Packer:
     cdef bint use_float
     cdef bint autoreset
     cdef bint datetime
+    
+    # Streaming extensions
+    cdef object _stream_ctx
+    cdef bint enable_incremental
+    cdef bint enable_compression
+    cdef bint enable_encryption
+    cdef int compression_level
+    cdef object encryption_key
+    cdef object sensitive_fields
 
     def __cinit__(self, buf_size=256*1024, **_kwargs):
         self.pk.buf = <char*> PyMem_Malloc(buf_size)
@@ -117,11 +144,20 @@ cdef class Packer:
         self.pk.buf_size = buf_size
         self.pk.length = 0
         self.exports = 0
+        
+        # Streaming extensions initialization
+        self._stream_ctx = None
 
     def __dealloc__(self):
         PyMem_Free(self.pk.buf)
         self.pk.buf = NULL
         assert self.exports == 0
+        
+        # Clean up streaming extensions context if needed
+        if self._stream_ctx is not None:
+            from ._stream_extensions import _destroy_stream_extensions_context
+            _destroy_stream_extensions_context(self._stream_ctx)
+            self._stream_ctx = None
 
     cdef _check_exports(self):
         if self.exports > 0:
@@ -131,7 +167,10 @@ cdef class Packer:
     def __init__(self, *, default=None,
                  bint use_single_float=False, bint autoreset=True, bint use_bin_type=True,
                  bint strict_types=False, bint datetime=False, unicode_errors=None,
-                 buf_size=256*1024):
+                 buf_size=256*1024,
+                 bint enable_incremental=False, bint enable_compression=False,
+                 int compression_level=5, bint enable_encryption=False,
+                 encryption_key=None, sensitive_fields=None):
         self.use_float = use_single_float
         self.strict_types = strict_types
         self.autoreset = autoreset
@@ -147,6 +186,28 @@ cdef class Packer:
             self.unicode_errors = NULL
         else:
             self.unicode_errors = self._berrors
+        
+        # Streaming extensions configuration
+        self.enable_incremental = enable_incremental
+        self.enable_compression = enable_compression
+        self.enable_encryption = enable_encryption
+        self.compression_level = compression_level
+        self.encryption_key = encryption_key
+        self.sensitive_fields = sensitive_fields
+        
+        # Initialize streaming extensions context if needed
+        if enable_incremental or enable_compression or enable_encryption:
+            from ._stream_extensions import _create_stream_extensions_context
+            self._stream_ctx = _create_stream_extensions_context(
+                enable_incremental=enable_incremental,
+                enable_compression=enable_compression,
+                enable_encryption=enable_encryption,
+                compression=MSGPACK_COMPRESSION_LZ77 if enable_compression else MSGPACK_COMPRESSION_NONE,
+                compression_level=compression_level,
+                encryption=MSGPACK_ENCRYPTION_AES_GCM if enable_encryption else MSGPACK_ENCRYPTION_NONE,
+                encryption_key=encryption_key,
+                sensitive_fields=sensitive_fields
+            )
 
     # returns -2 when default should(o) be called
     cdef int _pack_inner(self, object o, bint will_default, int nest_limit) except -1:
@@ -279,8 +340,15 @@ cdef class Packer:
             raise
         if ret:  # should not happen.
             raise RuntimeError("internal error")
+        
+        cdef object buf = PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
+        
+        # Apply streaming extensions if enabled
+        if self._stream_ctx is not None:
+            from ._stream_extensions import _pack_stream_extensions
+            buf = _pack_stream_extensions(self._stream_ctx, buf)
+        
         if self.autoreset:
-            buf = PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
             self.pk.length = 0
             return buf
 
