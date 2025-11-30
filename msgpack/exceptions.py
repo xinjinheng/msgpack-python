@@ -42,6 +42,14 @@ class ExtraData(UnpackValueError):
         return "unpack(b) received extra data."
 
 
+class ChunkVerifyError(UnpackException):
+    """Chunk verification failed"""
+
+
+class BreakpointCorruptError(UnpackException):
+    """Breakpoint data is corrupt"""
+
+
 # Deprecated.  Use Exception instead to catch all exception during packing.
 PackException = Exception
 PackValueError = ValueError

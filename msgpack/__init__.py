@@ -3,6 +3,7 @@ import os
 
 from .exceptions import *  # noqa: F403
 from .ext import ExtType, Timestamp
+from . import chunked
 
 version = (1, 1, 2)
 __version__ = "1.1.2"
