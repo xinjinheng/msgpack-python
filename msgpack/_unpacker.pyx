@@ -8,12 +8,18 @@ from libc.string cimport *
 from libc.limits cimport *
 from libc.stdint cimport uint64_t
 
+import msgpack
+import hashlib
+import os
+import sys
+
 from .exceptions import (
     BufferFull,
     OutOfData,
     ExtraData,
     FormatError,
     StackError,
+    CheckpointError,
 )
 from .ext import ExtType, Timestamp
 
@@ -314,9 +320,14 @@ cdef class Unpacker:
     cdef object unicode_errors
     cdef Py_ssize_t max_buffer_size
     cdef uint64_t stream_offset
+    cdef uint64_t parsed_objects_count
+    cdef bint use_list, raw, strict_map_key
+    cdef int timestamp
+    cdef Py_ssize_t max_str_len, max_bin_len, max_array_len, max_map_len, max_ext_len
 
     def __cinit__(self):
         self.buf = NULL
+        self.parsed_objects_count = 0
 
     def __dealloc__(self):
         PyMem_Free(self.buf)
@@ -373,6 +384,17 @@ cdef class Unpacker:
         self.buf_head = 0
         self.buf_tail = 0
         self.stream_offset = 0
+
+        # Save configuration for checkpoint
+        self.use_list = use_list
+        self.raw = raw
+        self.timestamp = timestamp
+        self.strict_map_key = strict_map_key
+        self.max_str_len = max_str_len
+        self.max_bin_len = max_bin_len
+        self.max_array_len = max_array_len
+        self.max_map_len = max_map_len
+        self.max_ext_len = max_ext_len
 
         if unicode_errors is not None:
             self.unicode_errors = unicode_errors
@@ -468,6 +490,7 @@ cdef class Unpacker:
             if ret == 1:
                 obj = unpack_data(&self.ctx)
                 unpack_init(&self.ctx)
+                self.parsed_objects_count += 1
                 return obj
             elif ret == 0:
                 if self.file_like is not None:
@@ -552,3 +575,215 @@ cdef class Unpacker:
 
     #def _off(self):
     #    return self.buf_head
+
+    @cython.critical_section
+    def get_progress(self):
+        """Return the current unpack progress as a tuple of (parsed_objects, total_estimated_objects)
+        
+        total_estimated_objects is currently always None as it's not possible to accurately estimate
+        the total number of objects in a streaming msgpack format.
+        """
+        return (self.parsed_objects_count, None)
+
+    @cython.critical_section
+    def save_checkpoint(self, file_path):
+        """Save current unpacker state to a checkpoint file
+        
+        Args:
+            file_path (str): Path to the checkpoint file to save
+        
+        Raises:
+            CheckpointError: If there was an error saving the checkpoint
+        """
+        try:
+            # Get unparsed buffer data
+            unparsed_data = b""
+            if self.buf_head < self.buf_tail:
+                unparsed_data = PyBytes_FromStringAndSize(self.buf + self.buf_head, self.buf_tail - self.buf_head)
+            
+            # Save stack state
+            stack_state = []
+            for i in range(self.ctx.top + 1):
+                stack_item = {
+                    "obj": None,  # Cannot serialize Python objects in progress
+                    "size": self.ctx.stack[i].size,
+                    "count": self.ctx.stack[i].count,
+                    "ct": self.ctx.stack[i].ct,
+                    "map_key": None,  # Cannot serialize map keys in progress
+                }
+                stack_state.append(stack_item)
+            
+            # Create checkpoint data
+            checkpoint = {
+                "version": "1.0",
+                "config": {
+                    "use_list": self.use_list,
+                    "raw": self.raw,
+                    "timestamp": self.timestamp,
+                    "strict_map_key": self.strict_map_key,
+                    "unicode_errors": self.unicode_errors,
+                    "max_str_len": self.max_str_len,
+                    "max_bin_len": self.max_bin_len,
+                    "max_array_len": self.max_array_len,
+                    "max_map_len": self.max_map_len,
+                    "max_ext_len": self.max_ext_len,
+                    "max_buffer_size": self.max_buffer_size,
+                    "read_size": self.read_size,
+                },
+                "state": {
+                    "stream_offset": self.stream_offset,
+                    "parsed_objects_count": self.parsed_objects_count,
+                    "buf_head": self.buf_head,
+                    "buf_tail": self.buf_tail,
+                    "cs": self.ctx.cs,
+                    "trail": self.ctx.trail,
+                    "top": self.ctx.top,
+                    "stack_state": stack_state,
+                    "unparsed_data": unparsed_data,
+                },
+                "hooks": {
+                    "object_hook": self.object_hook,
+                    "object_pairs_hook": self.object_pairs_hook,
+                    "list_hook": self.list_hook,
+                    "ext_hook": self.ext_hook,
+                }
+            }
+            
+            # Serialize checkpoint
+            packed_checkpoint = msgpack.packb(checkpoint)
+            
+            # Calculate checksum
+            checksum = hashlib.sha256(packed_checkpoint).digest()
+            
+            # Write to file with locking
+            with open(file_path, 'wb') as f:
+                # File locking for cross-platform compatibility
+                if sys.platform == 'win32':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1024)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                
+                # Write checksum first
+                f.write(checksum)
+                # Write packed checkpoint
+                f.write(packed_checkpoint)
+                
+                if sys.platform == 'win32':
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1024)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    
+        except Exception as e:
+            raise CheckpointError(f"Failed to save checkpoint: {str(e)}")
+
+    @cython.critical_section
+    def load_checkpoint(self, file_path):
+        """Load unpacker state from a checkpoint file
+        
+        Args:
+            file_path (str): Path to the checkpoint file to load
+        
+        Raises:
+            CheckpointError: If there was an error loading the checkpoint
+        """
+        try:
+            with open(file_path, 'rb') as f:
+                # File locking for cross-platform compatibility
+                if sys.platform == 'win32':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1024)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+                
+                # Read checksum
+                expected_checksum = f.read(32)
+                # Read packed checkpoint
+                packed_checkpoint = f.read()
+                
+                if sys.platform == 'win32':
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1024)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            
+            # Verify checksum
+            actual_checksum = hashlib.sha256(packed_checkpoint).digest()
+            if actual_checksum != expected_checksum:
+                raise CheckpointError("Checkpoint file corrupted: checksum mismatch")
+            
+            # Deserialize checkpoint
+            checkpoint = msgpack.unpackb(packed_checkpoint)
+            
+            # Check version compatibility
+            if checkpoint.get("version") != "1.0":
+                raise CheckpointError(f"Unsupported checkpoint version: {checkpoint.get('version')}")
+            
+            # Clear current state
+            if self.buf is not NULL:
+                PyMem_Free(self.buf)
+            
+            # Restore configuration
+            config = checkpoint["config"]
+            self.use_list = config["use_list"]
+            self.raw = config["raw"]
+            self.timestamp = config["timestamp"]
+            self.strict_map_key = config["strict_map_key"]
+            self.unicode_errors = config.get("unicode_errors")
+            self.max_str_len = config["max_str_len"]
+            self.max_bin_len = config["max_bin_len"]
+            self.max_array_len = config["max_array_len"]
+            self.max_map_len = config["max_map_len"]
+            self.max_ext_len = config["max_ext_len"]
+            self.max_buffer_size = config["max_buffer_size"]
+            self.read_size = config["read_size"]
+            
+            # Restore hooks
+            hooks = checkpoint["hooks"]
+            self.object_hook = hooks["object_hook"]
+            self.object_pairs_hook = hooks["object_pairs_hook"]
+            self.list_hook = hooks["list_hook"]
+            self.ext_hook = hooks["ext_hook"]
+            
+            # Restore state
+            state = checkpoint["state"]
+            self.stream_offset = state["stream_offset"]
+            self.parsed_objects_count = state["parsed_objects_count"]
+            
+            # Reinitialize context
+            cerr = self.unicode_errors if self.unicode_errors is not None else NULL
+            init_ctx(&self.ctx, self.object_hook, self.object_pairs_hook, self.list_hook,
+                     self.ext_hook, self.use_list, self.raw, self.timestamp, self.strict_map_key, cerr,
+                     self.max_str_len, self.max_bin_len, self.max_array_len,
+                     self.max_map_len, self.max_ext_len)
+            
+            # Restore context state
+            self.ctx.cs = state["cs"]
+            self.ctx.trail = state["trail"]
+            self.ctx.top = state["top"]
+            
+            # Restore stack state
+            stack_state = state["stack_state"]
+            for i in range(min(len(stack_state), MSGPACK_EMBED_STACK_SIZE)):
+                self.ctx.stack[i].size = stack_state[i]["size"]
+                self.ctx.stack[i].count = stack_state[i]["count"]
+                self.ctx.stack[i].ct = stack_state[i]["ct"]
+            
+            # Restore buffer
+            unparsed_data = state["unparsed_data"]
+            self.buf_size = max(self.read_size, len(unparsed_data))
+            self.buf = <char*>PyMem_Malloc(self.buf_size)
+            if self.buf == NULL:
+                raise MemoryError("Unable to allocate internal buffer for checkpoint restore")
+            
+            self.buf_head = 0
+            self.buf_tail = len(unparsed_data)
+            memcpy(self.buf, PyBytes_AsString(unparsed_data), len(unparsed_data))
+            
+            # Clear file_like to avoid conflicts
+            self.file_like = None
+            self.file_like_read = None
+            
+        except Exception as e:
+            raise CheckpointError(f"Failed to load checkpoint: {str(e)}")
