@@ -2,6 +2,9 @@
 
 import struct
 import sys
+import json
+import hashlib
+import os
 from datetime import datetime as _DateTime
 
 if hasattr(sys, "pypy_version_info"):
@@ -303,6 +306,7 @@ class Unpacker:
         self._max_map_len = max_map_len
         self._max_ext_len = max_ext_len
         self._stream_offset = 0
+        self._parsed_objects = 0
 
         if list_hook is not None and not callable(list_hook):
             raise TypeError("`list_hook` is not callable")
@@ -566,6 +570,7 @@ class Unpacker:
         try:
             ret = self._unpack(EX_CONSTRUCT)
             self._consume()
+            self._parsed_objects += 1
             return ret
         except OutOfData:
             self._consume()
@@ -585,6 +590,7 @@ class Unpacker:
         except RecursionError:
             raise StackError
         self._consume()
+        self._parsed_objects += 1
         return ret
 
     def read_array_header(self):
@@ -599,6 +605,130 @@ class Unpacker:
 
     def tell(self):
         return self._stream_offset
+
+    def save_checkpoint(self, file_path):
+        """Save the current unpacker state to a checkpoint file.
+
+        Args:
+            file_path (str): The path to the checkpoint file to create.
+
+        Raises:
+            IOError: If there's an error writing to the checkpoint file.
+        """
+        # Prepare checkpoint data
+        checkpoint = {
+            'version': 1,
+            'stream_offset': self._stream_offset,
+            'parsed_objects': self._parsed_objects,
+            'buffer': bytes(self._buffer[self._buff_i:]),  # Unparsed data in buffer
+            'buffer_i': 0,  # After recovery, we'll start from the beginning of the saved buffer
+            'buf_checkpoint': 0,
+            'config': {
+                'use_list': self._use_list,
+                'raw': self._raw,
+                'timestamp': self._timestamp,
+                'strict_map_key': self._strict_map_key,
+                'max_buffer_size': self._max_buffer_size,
+                'max_str_len': self._max_str_len,
+                'max_bin_len': self._max_bin_len,
+                'max_array_len': self._max_array_len,
+                'max_map_len': self._max_map_len,
+                'max_ext_len': self._max_ext_len,
+                'unicode_errors': self._unicode_errors,
+            }
+        }
+
+        # Convert to JSON and compute checksum
+        checkpoint_json = json.dumps(checkpoint, ensure_ascii=False).encode('utf-8')
+        checksum = hashlib.sha256(checkpoint_json).hexdigest().encode('utf-8')
+
+        # Write to file with lock to prevent concurrent writes
+        lock_file = f"{file_path}.lock"
+        while True:
+            try:
+                # Create lock file (this will fail if another process has the lock)
+                with open(lock_file, 'x'):
+                    pass
+                break
+            except FileExistsError:
+                # Lock file exists, wait a bit and try again
+                import time
+                time.sleep(0.1)
+
+        try:
+            # Write checkpoint data and checksum to file
+            with open(file_path, 'wb') as f:
+                f.write(checksum)
+                f.write(b'\n')
+                f.write(checkpoint_json)
+        finally:
+            # Remove lock file
+            os.unlink(lock_file)
+
+    def load_checkpoint(self, file_path):
+        """Load unpacker state from a checkpoint file.
+
+        Args:
+            file_path (str): The path to the checkpoint file to load.
+
+        Raises:
+            FileNotFoundError: If the checkpoint file doesn't exist.
+            IOError: If there's an error reading from the checkpoint file.
+            ValueError: If the checkpoint file is corrupted or version incompatible.
+        """
+        # Read checkpoint file
+        with open(file_path, 'rb') as f:
+            lines = f.readlines()
+            if len(lines) < 2:
+                raise ValueError("Corrupted checkpoint file: insufficient data")
+
+            # Extract checksum and checkpoint data
+            checksum = lines[0].strip()
+            checkpoint_json = b''.join(lines[1:])
+
+            # Verify checksum
+            computed_checksum = hashlib.sha256(checkpoint_json).hexdigest().encode('utf-8')
+            if checksum != computed_checksum:
+                raise ValueError("Corrupted checkpoint file: checksum mismatch")
+
+            # Parse checkpoint JSON
+            checkpoint = json.loads(checkpoint_json.decode('utf-8'))
+
+            # Check version compatibility (currently only version 1 is supported)
+            if checkpoint.get('version') != 1:
+                raise ValueError(f"Unsupported checkpoint version: {checkpoint.get('version')}")
+
+            # Restore unpacker state
+            self._stream_offset = checkpoint.get('stream_offset', 0)
+            self._parsed_objects = checkpoint.get('parsed_objects', 0)
+            self._buffer = bytearray(checkpoint.get('buffer', b''))
+            self._buff_i = checkpoint.get('buffer_i', 0)
+            self._buf_checkpoint = checkpoint.get('buf_checkpoint', 0)
+
+            # Restore config parameters
+            config = checkpoint.get('config', {})
+            self._use_list = config.get('use_list', True)
+            self._raw = config.get('raw', False)
+            self._timestamp = config.get('timestamp', 0)
+            self._strict_map_key = config.get('strict_map_key', True)
+            self._max_buffer_size = config.get('max_buffer_size', 100 * 1024 * 1024)
+            self._max_str_len = config.get('max_str_len', -1)
+            self._max_bin_len = config.get('max_bin_len', -1)
+            self._max_array_len = config.get('max_array_len', -1)
+            self._max_map_len = config.get('max_map_len', -1)
+            self._max_ext_len = config.get('max_ext_len', -1)
+            self._unicode_errors = config.get('unicode_errors', 'strict')
+
+    def get_progress(self):
+        """Get the current unpacking progress.
+
+        Returns:
+            tuple: A tuple containing (parsed_objects, total_objects_estimate).
+                   total_objects_estimate is always None in this implementation
+                   as we don't have a way to determine the total number of objects
+                   in the stream in advance.
+        """
+        return (self._parsed_objects, None)
 
 
 class Packer:
