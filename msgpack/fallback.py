@@ -37,8 +37,12 @@ else:
         return []
 
 
-from .exceptions import BufferFull, ExtraData, FormatError, OutOfData, StackError
+from .exceptions import BufferFull, ExtraData, FormatError, OutOfData, StackError, CheckpointError
 from .ext import ExtType, Timestamp
+
+import os
+import hashlib
+import msgpack
 
 EX_SKIP = 0
 EX_CONSTRUCT = 1
@@ -303,6 +307,7 @@ class Unpacker:
         self._max_map_len = max_map_len
         self._max_ext_len = max_ext_len
         self._stream_offset = 0
+        self.parsed_objects_count = 0
 
         if list_hook is not None and not callable(list_hook):
             raise TypeError("`list_hook` is not callable")
@@ -565,6 +570,7 @@ class Unpacker:
     def __next__(self):
         try:
             ret = self._unpack(EX_CONSTRUCT)
+            self.parsed_objects_count += 1
             self._consume()
             return ret
         except OutOfData:
@@ -582,6 +588,7 @@ class Unpacker:
     def unpack(self):
         try:
             ret = self._unpack(EX_CONSTRUCT)
+            self.parsed_objects_count += 1
         except RecursionError:
             raise StackError
         self._consume()
@@ -599,6 +606,143 @@ class Unpacker:
 
     def tell(self):
         return self._stream_offset
+
+    def get_progress(self):
+        """Get unpacking progress
+
+        Returns:
+            tuple: (parsed_objects_count, total_objects_estimate)
+            total_objects_estimate is always None for pure Python implementation
+        """
+        return (self.parsed_objects_count, None)
+
+    def save_checkpoint(self, file_path):
+        """Save current unpacking state to a checkpoint file
+
+        Args:
+            file_path (str): Path to save checkpoint file
+
+        Raises:
+            CheckpointError: If failed to save checkpoint
+        """
+        try:
+            # Create lock file to prevent concurrent writes
+            lock_path = file_path + ".lock"
+            if os.path.exists(lock_path):
+                raise CheckpointError("Checkpoint file is locked by another process")
+            
+            with open(lock_path, 'w') as f:
+                f.write(str(os.getpid()))
+            
+            # Prepare checkpoint data
+            checkpoint = {
+                'version': '1.0',
+                'config': {
+                    'use_list': self._use_list,
+                    'raw': self._raw,
+                    'timestamp': self._timestamp,
+                    'strict_map_key': self._strict_map_key,
+                    'unicode_errors': self._unicode_errors,
+                    'max_buffer_size': self._max_buffer_size,
+                    'max_str_len': self._max_str_len,
+                    'max_bin_len': self._max_bin_len,
+                    'max_array_len': self._max_array_len,
+                    'max_map_len': self._max_map_len,
+                    'max_ext_len': self._max_ext_len
+                },
+                'state': {
+                    'parsed_objects_count': self.parsed_objects_count,
+                    'stream_offset': self._stream_offset,
+                    'buff_i': self._buff_i,
+                    'buf_checkpoint': self._buf_checkpoint,
+                    'remaining_buffer': bytes(self._buffer[self._buff_i:])
+                }
+            }
+            
+            # Generate checksum
+            data = msgpack.packb(checkpoint)
+            checksum = hashlib.sha256(data).hexdigest()
+            
+            # Final checkpoint with checksum
+            final_checkpoint = {
+                'checksum': checksum,
+                'data': data
+            }
+            
+            # Write to file
+            with open(file_path, 'wb') as f:
+                msgpack.packb(final_checkpoint, f)
+            
+            # Remove lock
+            os.unlink(lock_path)
+            
+        except Exception as e:
+            # Cleanup lock if exists
+            if 'lock_path' in locals() and os.path.exists(lock_path):
+                os.unlink(lock_path)
+            raise CheckpointError(f"Failed to save checkpoint: {e}") from e
+
+    def load_checkpoint(self, file_path):
+        """Load unpacking state from a checkpoint file
+
+        Args:
+            file_path (str): Path to checkpoint file
+
+        Raises:
+            CheckpointError: If failed to load or validate checkpoint
+        """
+        try:
+            # Check lock file
+            lock_path = file_path + ".lock"
+            if os.path.exists(lock_path):
+                raise CheckpointError("Checkpoint file is locked by another process")
+            
+            # Read checkpoint file
+            with open(file_path, 'rb') as f:
+                final_checkpoint = msgpack.unpackb(f.read())
+            
+            # Validate checksum
+            data = final_checkpoint['data']
+            expected_checksum = final_checkpoint['checksum']
+            actual_checksum = hashlib.sha256(data).hexdigest()
+            
+            if actual_checksum != expected_checksum:
+                raise CheckpointError("Checkpoint file is corrupted (checksum mismatch)")
+            
+            # Load checkpoint data
+            checkpoint = msgpack.unpackb(data)
+            
+            # Check version compatibility
+            if checkpoint['version'] != '1.0':
+                raise CheckpointError(f"Unsupported checkpoint version: {checkpoint['version']}")
+            
+            # Restore configuration
+            config = checkpoint['config']
+            self._use_list = config['use_list']
+            self._raw = config['raw']
+            self._timestamp = config['timestamp']
+            self._strict_map_key = config['strict_map_key']
+            self._unicode_errors = config['unicode_errors']
+            self._max_buffer_size = config['max_buffer_size']
+            self._max_str_len = config['max_str_len']
+            self._max_bin_len = config['max_bin_len']
+            self._max_array_len = config['max_array_len']
+            self._max_map_len = config['max_map_len']
+            self._max_ext_len = config['max_ext_len']
+            
+            # Restore state
+            state = checkpoint['state']
+            self.parsed_objects_count = state['parsed_objects_count']
+            self._stream_offset = state['stream_offset']
+            self._buff_i = state['buff_i']
+            self._buf_checkpoint = state['buf_checkpoint']
+            
+            # Restore remaining buffer
+            self._buffer = bytearray(state['remaining_buffer'])
+            self._buff_i = state['buff_i']
+            
+        except Exception as e:
+            raise CheckpointError(f"Failed to load checkpoint: {e}") from e
 
 
 class Packer:
@@ -926,4 +1070,4 @@ class Packer:
         if _USING_STRINGBUILDER:
             return memoryview(self.bytes())
         else:
-            return self._buffer.getbuffer()
+            return self._buffer.getbuffer()

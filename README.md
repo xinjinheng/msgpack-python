@@ -72,6 +72,73 @@ for unpacked in unpacker:
     print(unpacked)
 ```
 
+### Incremental parsing and resumable unpacking
+
+`Unpacker` supports checkpoint functionality that allows you to save and restore
+unpacking state, enabling resumable unpacking of large streams. This is useful for
+recovering from interruptions when processing large files or network streams without
+reparsing already processed data.
+
+#### Key methods:
+
+1. `save_checkpoint(file_path)`: Save current unpacker state to a checkpoint file
+2. `load_checkpoint(file_path)`: Restore unpacker state from a checkpoint file
+3. `get_progress()`: Get current unpacking progress as (parsed_objects_count, total_estimated_objects)
+
+#### Example usage:
+
+```py
+import msgpack
+import tempfile
+import os
+
+# Create large test data
+large_data = [f"item_{i}" for i in range(100000)]
+packed_data = b''.join([msgpack.packb(item) for item in large_data])
+
+# Step 1: Partial unpack and save checkpoint
+checkpoint_file = tempfile.mktemp(suffix='.mpkckpt')
+
+unpacker1 = msgpack.Unpacker()
+unpacker1.feed(packed_data)
+
+results = []
+for i in range(50000):
+    results.append(unpacker1.unpack())
+
+# Save checkpoint after processing first 50,000 items
+unpacker1.save_checkpoint(checkpoint_file)
+
+# Step 2: Restore from checkpoint and continue unpacking
+unpacker2 = msgpack.Unpacker()
+unpacker2.load_checkpoint(checkpoint_file)
+
+# Continue unpacking remaining 50,000 items
+while True:
+    try:
+        results.append(unpacker2.unpack())
+    except msgpack.OutOfData:
+        break
+
+# Verify all items were unpacked
+assert len(results) == 100000
+assert results == large_data
+
+# Get progress
+parsed, total = unpacker2.get_progress()
+print(f"Parsed {parsed} objects")
+
+os.unlink(checkpoint_file)
+```
+
+#### Checkpoint features:
+
+- **State preservation**: Saves buffer position, parsed object count, nested parsing state, and configuration
+- **Checksum verification**: Uses SHA-256 checksum to detect corrupted checkpoint files
+- **File locking**: Uses cross-platform file locking to prevent concurrent writes to checkpoint files
+- **Versioning**: Supports checkpoint versioning for backward compatibility
+- **Hook preservation**: Restores all custom hooks (object_hook, ext_hook, etc.) from checkpoint
+
 
 ### Packing/unpacking of custom data types
 

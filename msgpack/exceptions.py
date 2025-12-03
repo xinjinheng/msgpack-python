@@ -23,6 +23,10 @@ class StackError(ValueError, UnpackException):
     """Too nested"""
 
 
+class CheckpointError(UnpackException):
+    pass
+
+
 # Deprecated.  Use ValueError instead
 UnpackValueError = ValueError
 
