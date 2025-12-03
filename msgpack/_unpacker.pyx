@@ -17,6 +17,10 @@ from .exceptions import (
 )
 from .ext import ExtType, Timestamp
 
+import json
+import hashlib
+import os
+
 cdef object giga = 1_000_000_000
 
 
@@ -314,6 +318,7 @@ cdef class Unpacker:
     cdef object unicode_errors
     cdef Py_ssize_t max_buffer_size
     cdef uint64_t stream_offset
+    cdef Py_ssize_t parsed_objects
 
     def __cinit__(self):
         self.buf = NULL
@@ -373,6 +378,7 @@ cdef class Unpacker:
         self.buf_head = 0
         self.buf_tail = 0
         self.stream_offset = 0
+        self.parsed_objects = 0
 
         if unicode_errors is not None:
             self.unicode_errors = unicode_errors
@@ -468,6 +474,7 @@ cdef class Unpacker:
             if ret == 1:
                 obj = unpack_data(&self.ctx)
                 unpack_init(&self.ctx)
+                self.parsed_objects += 1
                 return obj
             elif ret == 0:
                 if self.file_like is not None:
@@ -545,6 +552,155 @@ cdef class Unpacker:
     @cython.critical_section
     def __next__(self):
         return self._unpack(unpack_construct, 1)
+
+    def save_checkpoint(self, file_path):
+        """Save the current unpacker state to a checkpoint file.
+
+        Args:
+            file_path (str): The path to the checkpoint file to create.
+
+        Raises:
+            IOError: If there's an error writing to the checkpoint file.
+        """
+        # Prepare checkpoint data
+        checkpoint = {
+            'version': 1,
+            'stream_offset': self.stream_offset,
+            'parsed_objects': self.parsed_objects,
+            'buffer': bytes(self.buf[self.buf_head:self.buf_tail]),  # Unparsed data in buffer
+            'buffer_i': 0,  # After recovery, we'll start from the beginning of the saved buffer
+            'config': {
+                'use_list': getattr(self, '_use_list', True),
+                'raw': getattr(self, '_raw', False),
+                'timestamp': getattr(self, '_timestamp', 0),
+                'strict_map_key': getattr(self, '_strict_map_key', True),
+                'max_buffer_size': self.max_buffer_size,
+                'max_str_len': getattr(self, '_max_str_len', self.max_buffer_size),
+                'max_bin_len': getattr(self, '_max_bin_len', self.max_buffer_size),
+                'max_array_len': getattr(self, '_max_array_len', self.max_buffer_size),
+                'max_map_len': getattr(self, '_max_map_len', self.max_buffer_size // 2),
+                'max_ext_len': getattr(self, '_max_ext_len', self.max_buffer_size),
+                'unicode_errors': getattr(self, 'unicode_errors', 'strict'),
+            }
+        }
+
+        # Convert to JSON and compute checksum
+        checkpoint_json = json.dumps(checkpoint, ensure_ascii=False).encode('utf-8')
+        checksum = hashlib.sha256(checkpoint_json).hexdigest().encode('utf-8')
+
+        # Write to file with lock to prevent concurrent writes
+        lock_file = f"{file_path}.lock"
+        while True:
+            try:
+                # Create lock file (this will fail if another process has the lock)
+                with open(lock_file, 'x'):
+                    pass
+                break
+            except FileExistsError:
+                # Lock file exists, wait a bit and try again
+                import time
+                time.sleep(0.1)
+
+        try:
+            # Write checkpoint data and checksum to file
+            with open(file_path, 'wb') as f:
+                f.write(checksum)
+                f.write(b'\n')
+                f.write(checkpoint_json)
+        finally:
+            # Remove lock file
+            os.unlink(lock_file)
+
+    def load_checkpoint(self, file_path):
+        """Load unpacker state from a checkpoint file.
+
+        Args:
+            file_path (str): The path to the checkpoint file to load.
+
+        Raises:
+            FileNotFoundError: If the checkpoint file doesn't exist.
+            IOError: If there's an error reading from the checkpoint file.
+            ValueError: If the checkpoint file is corrupted or version incompatible.
+        """
+        # Read checkpoint file
+        with open(file_path, 'rb') as f:
+            lines = f.readlines()
+            if len(lines) < 2:
+                raise ValueError("Corrupted checkpoint file: insufficient data")
+
+            # Extract checksum and checkpoint data
+            checksum = lines[0].strip()
+            checkpoint_json = b''.join(lines[1:])
+
+            # Verify checksum
+            computed_checksum = hashlib.sha256(checkpoint_json).hexdigest().encode('utf-8')
+            if checksum != computed_checksum:
+                raise ValueError("Corrupted checkpoint file: checksum mismatch")
+
+            # Parse checkpoint JSON
+            checkpoint = json.loads(checkpoint_json.decode('utf-8'))
+
+            # Check version compatibility (currently only version 1 is supported)
+            if checkpoint.get('version') != 1:
+                raise ValueError(f"Unsupported checkpoint version: {checkpoint.get('version')}")
+
+            # Restore unpacker state
+            self.stream_offset = checkpoint.get('stream_offset', 0)
+            self.parsed_objects = checkpoint.get('parsed_objects', 0)
+
+            # Restore buffer
+            buffer_data = checkpoint.get('buffer', b'')
+            buffer_len = len(buffer_data)
+            if buffer_len > 0:
+                # Allocate new buffer or resize existing one
+                if buffer_len > self.buf_size:
+                    # Resize buffer
+                    new_buf = <char*>PyMem_Malloc(buffer_len)
+                    if new_buf == NULL:
+                        raise MemoryError("Unable to allocate buffer for checkpoint data.")
+                    PyMem_Free(self.buf)
+                    self.buf = new_buf
+                    self.buf_size = buffer_len
+
+                # Copy buffer data
+                memcpy(self.buf, buffer_data, buffer_len)
+                self.buf_head = 0
+                self.buf_tail = buffer_len
+            else:
+                # Clear buffer
+                self.buf_head = 0
+                self.buf_tail = 0
+
+            # Restore config parameters (note: some configs are stored in ctx.user)
+            config = checkpoint.get('config', {})
+
+            # Note: We can't easily modify ctx.user directly from here because it's a C struct
+            # and the init_ctx function is only called once in __init__. However, for the most
+            # important configs, we can store them as attributes on the Unpacker instance and
+            # then modify the ctx.user struct directly if needed. For now, we'll just store them
+            # as attributes for future reference.
+
+            self._use_list = config.get('use_list', True)
+            self._raw = config.get('raw', False)
+            self._timestamp = config.get('timestamp', 0)
+            self._strict_map_key = config.get('strict_map_key', True)
+            self._max_str_len = config.get('max_str_len', self.max_buffer_size)
+            self._max_bin_len = config.get('max_bin_len', self.max_buffer_size)
+            self._max_array_len = config.get('max_array_len', self.max_buffer_size)
+            self._max_map_len = config.get('max_map_len', self.max_buffer_size // 2)
+            self._max_ext_len = config.get('max_ext_len', self.max_buffer_size)
+            self.unicode_errors = config.get('unicode_errors', 'strict')
+
+    def get_progress(self):
+        """Get the current unpacking progress.
+
+        Returns:
+            tuple: A tuple containing (parsed_objects, total_objects_estimate).
+                   total_objects_estimate is always None in this implementation
+                   as we don't have a way to determine the total number of objects
+                   in the stream in advance.
+        """
+        return (self.parsed_objects, None)
 
     # for debug.
     #def _buf(self):
