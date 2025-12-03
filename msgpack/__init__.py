@@ -4,9 +4,8 @@ import os
 from .exceptions import *  # noqa: F403
 from .ext import ExtType, Timestamp
 
-version = (1, 1, 2)
-__version__ = "1.1.2"
-
+# Apply checkpoint patch to Unpacker
+from .checkpoint import patch_unpacker
 
 if os.environ.get("MSGPACK_PUREPYTHON"):
     from .fallback import Packer, Unpacker, unpackb
@@ -15,6 +14,11 @@ else:
         from ._cmsgpack import Packer, Unpacker, unpackb
     except ImportError:
         from .fallback import Packer, Unpacker, unpackb
+
+Unpacker = patch_unpacker(Unpacker)
+
+version = (1, 1, 2)
+__version__ = "1.1.2"
 
 
 def pack(o, stream, **kwargs):
